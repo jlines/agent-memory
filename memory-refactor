@@ -1,0 +1,226 @@
+#!/usr/bin/env python3
+"""
+memory-refactor — nightly memory refactor job
+Reads today's scratch log → invokes AWS Bedrock → writes structured records to domain files
+
+Usage:
+  memory-refactor [--date YYYY-MM-DD] [--dry-run] [--model MODEL_ID] [--workspace PATH] [--profile PROFILE]
+"""
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+from datetime import date
+from pathlib import Path
+
+# --- defaults ---
+DEFAULT_MODEL   = "amazon.nova-micro-v1:0"
+DEFAULT_PROFILE = "default"
+DEFAULT_REGION  = "us-east-1"
+
+# --- args ---
+parser = argparse.ArgumentParser(description="Nightly memory refactor")
+parser.add_argument("--date",      default=str(date.today()), help="Date to process (YYYY-MM-DD)")
+parser.add_argument("--dry-run",   action="store_true",       help="Print records, don't write")
+parser.add_argument("--model",     default=DEFAULT_MODEL,     help="Bedrock model ID")
+parser.add_argument("--profile",   default=DEFAULT_PROFILE,   help="AWS profile")
+parser.add_argument("--region",    default=DEFAULT_REGION,    help="AWS region")
+parser.add_argument("--workspace", default=os.environ.get("MEMORY_DIR", str(Path.home() / ".agent-memory")), help="Memory workspace root")
+args = parser.parse_args()
+
+WORKSPACE  = Path(args.workspace)
+DAILY_DIR  = WORKSPACE / "daily"
+DOMAIN_DIR = WORKSPACE / "domains"
+
+# --- log helper (defined early so it's always available) ---
+def log_run(count, model, target_date):
+    run_log = DAILY_DIR / "refactor.log"
+    from datetime import datetime
+    entry = f"[{datetime.now().strftime('%Y-%m-%d %H:%M')}] date={target_date} model={model} records={count}\n"
+    run_log.open("a").write(entry)
+
+# --- load scratch log ---
+scratch_path = DAILY_DIR / f"{args.date}.log"
+if not scratch_path.exists():
+    print(f"No scratch log found for {args.date}: {scratch_path}", file=sys.stderr)
+    sys.exit(0)
+
+scratch_content = scratch_path.read_text().strip()
+if not scratch_content:
+    print("Scratch log is empty, nothing to do.", file=sys.stderr)
+    sys.exit(0)
+
+# --- load domains from DOMAINS.md ---
+domains_md_path = DOMAIN_DIR / "DOMAINS.md"
+if not domains_md_path.exists():
+    print(f"ERROR: DOMAINS.md not found at {domains_md_path}", file=sys.stderr)
+    print("Create DOMAINS.md with your domain definitions before running.", file=sys.stderr)
+    sys.exit(1)
+
+domains_md = domains_md_path.read_text()
+
+# Extract valid domain names from DOMAINS.md table rows (| domain.md | ... |)
+VALID_DOMAINS = set(re.findall(r'\|\s*(\w+)\.md\s*\|', domains_md))
+if not VALID_DOMAINS:
+    print("ERROR: No domains found in DOMAINS.md. Add rows like: | domain.md | description |", file=sys.stderr)
+    sys.exit(1)
+
+VALID_TYPES = {"fact", "decision", "lesson", "plan", "note"}
+
+# --- load existing titles to avoid duplicates ---
+def load_domain_titles(domain):
+    domain_file = DOMAIN_DIR / f"{domain}.md"
+    if not domain_file.exists():
+        return []
+    titles = re.findall(r'^## (.+)$', domain_file.read_text(), re.MULTILINE)
+    return [t for t in titles if not t.startswith('#')]
+
+domain_titles = {d: load_domain_titles(d) for d in VALID_DOMAINS}
+existing_titles_block = "\n".join(
+    f"{d}: {' | '.join(titles) if titles else '(none)'}"
+    for d, titles in domain_titles.items()
+)
+
+# --- build prompt ---
+PROMPT = f"""You are a memory archivist for an AI agent system. Extract structured memory records from the raw daily log below and output JSON.
+
+## DOMAINS
+{domains_md}
+
+## EXISTING RECORD TITLES — DO NOT DUPLICATE THESE
+{existing_titles_block}
+
+## SCRATCH LOG ({args.date})
+{scratch_content}
+
+## OUTPUT RULES — READ CAREFULLY
+1. Output a raw JSON array ONLY. Absolutely no markdown, no code fences, no backticks, no prose before or after.
+2. The "domain" field must be one of exactly: {", ".join(sorted(VALID_DOMAINS))} — no .md suffix, no other values.
+3. If a title matches or closely resembles an existing record title above, SKIP it entirely. Do not write updates to existing records.
+4. Only write genuinely new records not covered by any existing title.
+5. If nothing new to write, return an empty array: []
+6. tags must be a comma-separated string, not an array.
+
+Each record: {{"domain": "...", "type": "...", "title": "...", "tags": "tag1,tag2", "message": "..."}}
+Optional field: "expires" (YYYY-MM-DD) for plan type only.
+Types: fact | decision | lesson | plan | note
+Max 8 records. Prefer quality over quantity. Skip noise."""
+
+# --- call bedrock ---
+try:
+    import boto3
+except ImportError:
+    print("boto3 not found. Install with: pip install boto3", file=sys.stderr)
+    sys.exit(1)
+
+print(f"Invoking {args.model}...", file=sys.stderr)
+
+session = boto3.Session(profile_name=args.profile, region_name=args.region)
+client  = session.client("bedrock-runtime")
+
+try:
+    response = client.converse(
+        modelId=args.model,
+        messages=[{"role": "user", "content": [{"text": PROMPT}]}],
+        inferenceConfig={"maxTokens": 4096, "temperature": 0.1}
+    )
+except Exception as e:
+    print(f"Bedrock error: {e}", file=sys.stderr)
+    sys.exit(1)
+
+raw_text = response["output"]["message"]["content"][0]["text"].strip()
+
+# strip markdown fences if model disobeyed
+raw_text = re.sub(r'^```(?:json)?\s*', '', raw_text, flags=re.MULTILINE)
+raw_text = re.sub(r'\s*```$', '', raw_text, flags=re.MULTILINE)
+raw_text = raw_text.strip()
+
+# --- parse JSON ---
+try:
+    records = json.loads(raw_text)
+except json.JSONDecodeError as e:
+    print(f"Failed to parse model output as JSON: {e}", file=sys.stderr)
+    print(f"Raw output:\n{raw_text}", file=sys.stderr)
+    sys.exit(1)
+
+if not isinstance(records, list):
+    print(f"Expected JSON array, got: {type(records)}", file=sys.stderr)
+    sys.exit(1)
+
+if not records:
+    print("Model returned empty array — nothing to write.", file=sys.stderr)
+    log_run(0, args.model, args.date)
+    sys.exit(0)
+
+# --- validate + write records ---
+written = 0
+skipped = 0
+
+for i, record in enumerate(records):
+    domain  = str(record.get("domain", "")).replace(".md", "").strip()
+    rtype   = str(record.get("type", "")).strip()
+    title   = str(record.get("title", "")).strip()
+    tags    = str(record.get("tags", "")).strip()
+    message = str(record.get("message", "")).strip()
+    expires = str(record.get("expires", "")).strip()
+
+    errors = []
+    if domain not in VALID_DOMAINS:
+        errors.append(f"invalid domain '{domain}'")
+    if rtype not in VALID_TYPES:
+        errors.append(f"invalid type '{rtype}'")
+    if not title:
+        errors.append("missing title")
+    if not message:
+        errors.append("missing message")
+
+    if errors:
+        print(f"[{i+1}] SKIP (validation): {', '.join(errors)} — {title!r}", file=sys.stderr)
+        skipped += 1
+        continue
+
+    if args.dry_run:
+        print(f"\n[{i+1}] DRY RUN — {domain} / {rtype} / {title}")
+        print(f"  tags: {tags}")
+        print(f"  message: {message[:120]}{'...' if len(message) > 120 else ''}")
+        written += 1
+        continue
+
+    cmd = [
+        str(Path.home() / "bin" / "memory-write"),
+        "--domain",  domain,
+        "--type",    rtype,
+        "--title",   title,
+    ]
+    if tags:
+        cmd += ["--tags", tags]
+    if expires:
+        cmd += ["--expires", expires]
+    cmd += ["--message", message]
+
+    env = os.environ.copy()
+    env["MEMORY_DIR"] = str(DOMAIN_DIR)
+
+    try:
+        subprocess.run(cmd, check=True, capture_output=True, text=True, env=env)
+        print(f"[{i+1}] ✓ {domain} / {rtype} / {title}", file=sys.stderr)
+        written += 1
+    except subprocess.CalledProcessError as e:
+        print(f"[{i+1}] FAIL: {e.stderr.strip()}", file=sys.stderr)
+        skipped += 1
+
+# --- archive scratch log ---
+if not args.dry_run and written > 0:
+    archive_dir = DAILY_DIR / "archive"
+    archive_dir.mkdir(exist_ok=True)
+    scratch_path.rename(archive_dir / f"{args.date}.log")
+    print(f"Archived: {archive_dir / args.date}.log", file=sys.stderr)
+
+# --- log the run ---
+if not args.dry_run:
+    log_run(written, args.model, args.date)
+
+print(f"\nDone: {written} written, {skipped} skipped.", file=sys.stderr)

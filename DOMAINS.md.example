@@ -1,0 +1,12 @@
+# Memory Domains
+
+Domain files live in `domains/`. Each row here registers a domain that `memory-write` and `memory-refactor` will recognize.
+
+| File | Scope | Added |
+|------|-------|-------|
+| lessons.md | Cross-domain patterns and learnings | 2026-01-01 |
+| infrastructure.md | Servers, devices, services, local config | 2026-01-01 |
+| auth.md | Credentials, API keys, auth profiles, access | 2026-01-01 |
+| projects.md | Project status, next steps, blockers, todos | 2026-01-01 |
+
+Copy this to `~/.agent-memory/domains/DOMAINS.md` and edit to match your domains.

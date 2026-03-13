@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# memory-scratch — fast append to today's scratch log
+# Usage: memory-scratch [--agent NAME] [--workspace PATH] "your note"
+#        echo "your note" | memory-scratch [--agent NAME]
+#
+# Writes: $MEMORY_DIR/daily/YYYY-MM-DD.log
+# Format: [AgentName HH:MM] note text
+
+set -euo pipefail
+
+WORKSPACE="${MEMORY_DIR:-$HOME/.agent-memory}"
+AGENT="${MEMORY_AGENT:-agent}"
+MESSAGE=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --agent)     AGENT="$2";     shift 2 ;;
+    --workspace) WORKSPACE="$2"; shift 2 ;;
+    --help|-h)
+      echo "Usage: memory-scratch [--agent NAME] [--workspace PATH] \"note text\""
+      echo "       echo \"note text\" | memory-scratch [--agent NAME]"
+      echo ""
+      echo "Environment variables:"
+      echo "  MEMORY_DIR    Base memory directory (default: ~/.agent-memory)"
+      echo "  MEMORY_AGENT  Agent name tag (default: agent)"
+      exit 0
+      ;;
+    *)
+      MESSAGE="$*"
+      break
+      ;;
+  esac
+done
+
+# read from stdin if no message arg
+if [[ -z "$MESSAGE" ]]; then
+  if [[ -t 0 ]]; then
+    echo "Enter note (Ctrl-D when done):" >&2
+  fi
+  MESSAGE="$(cat)"
+fi
+
+if [[ -z "$MESSAGE" ]]; then
+  echo "ERROR: No note provided" >&2
+  exit 1
+fi
+
+SCRATCH_DIR="$WORKSPACE/daily"
+mkdir -p "$SCRATCH_DIR"
+
+TODAY="$(date +%Y-%m-%d)"
+TIME="$(date +%H:%M)"
+LOG_FILE="$SCRATCH_DIR/$TODAY.log"
+
+printf "[%s %s] %s\n" "$AGENT" "$TIME" "$MESSAGE" >> "$LOG_FILE"
+
+echo "✓ $LOG_FILE" >&2

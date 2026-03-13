@@ -1,0 +1,132 @@
+#!/usr/bin/env bash
+# memory-write — structured write gate for agent domain memory files
+# Usage: memory-write --domain <domain> --type <type> --title "..." [--tags "t1,t2"] [--expires YYYY-MM-DD] [--message "..."]
+# Content is read from --message or stdin if --message is omitted.
+
+set -euo pipefail
+
+MEMORY_DIR="${MEMORY_DIR:-$HOME/.agent-memory/domains}"
+DOMAINS_FILE="$MEMORY_DIR/DOMAINS.md"
+AGENT="${MEMORY_AGENT:-agent}"
+
+# --- parse args ---
+DOMAIN=""
+TYPE=""
+TITLE=""
+TAGS=""
+EXPIRES=""
+MESSAGE=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --domain)   DOMAIN="$2";  shift 2 ;;
+    --type)     TYPE="$2";    shift 2 ;;
+    --title)    TITLE="$2";   shift 2 ;;
+    --tags)     TAGS="$2";    shift 2 ;;
+    --expires)  EXPIRES="$2"; shift 2 ;;
+    --message)  MESSAGE="$2"; shift 2 ;;
+    --agent)    AGENT="$2";   shift 2 ;;
+    --help|-h)
+      echo "Usage: memory-write --domain <domain> --type <type> --title \"...\" [--tags \"t1,t2\"] [--expires YYYY-MM-DD] [--message \"...\"]"
+      echo ""
+      echo "Types: fact | decision | lesson | plan | note"
+      echo "Content: use --message or pipe via stdin"
+      echo ""
+      echo "Environment variables:"
+      echo "  MEMORY_DIR    Domain files directory (default: ~/.agent-memory/domains)"
+      echo "  MEMORY_AGENT  Agent name tag (default: agent)"
+      exit 0
+      ;;
+    *) echo "ERROR: Unknown argument: $1" >&2; exit 1 ;;
+  esac
+done
+
+# --- validate required fields ---
+errors=0
+
+if [[ -z "$DOMAIN" ]]; then
+  echo "ERROR: --domain is required" >&2
+  errors=$((errors + 1))
+fi
+
+if [[ -z "$TYPE" ]]; then
+  echo "ERROR: --type is required" >&2
+  errors=$((errors + 1))
+fi
+
+if [[ -z "$TITLE" ]]; then
+  echo "ERROR: --title is required" >&2
+  errors=$((errors + 1))
+fi
+
+# --- validate type ---
+VALID_TYPES="fact decision lesson plan note"
+if [[ -n "$TYPE" ]] && ! echo "$VALID_TYPES" | grep -qw "$TYPE"; then
+  echo "ERROR: --type must be one of: $VALID_TYPES" >&2
+  errors=$((errors + 1))
+fi
+
+# --- validate domain exists in DOMAINS.md ---
+if [[ -n "$DOMAIN" ]]; then
+  if [[ ! -f "$DOMAINS_FILE" ]]; then
+    echo "ERROR: DOMAINS.md not found at $DOMAINS_FILE" >&2
+    errors=$((errors + 1))
+  elif ! grep -q "| ${DOMAIN}.md" "$DOMAINS_FILE"; then
+    echo "ERROR: Domain '$DOMAIN' not found in DOMAINS.md" >&2
+    echo "  Registered domains:" >&2
+    grep '| .*.md' "$DOMAINS_FILE" | awk -F'|' '{print "  -" $2}' | tr -d ' ' | sed 's/\.md//' >&2
+    errors=$((errors + 1))
+  fi
+fi
+
+if [[ $errors -gt 0 ]]; then
+  exit 1
+fi
+
+# --- validate expires format if provided ---
+if [[ -n "$EXPIRES" ]] && ! echo "$EXPIRES" | grep -qE '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'; then
+  echo "ERROR: --expires must be in YYYY-MM-DD format" >&2
+  exit 1
+fi
+
+# --- read content ---
+if [[ -z "$MESSAGE" ]]; then
+  if [[ -t 0 ]]; then
+    echo "Enter content (Ctrl-D when done):" >&2
+  fi
+  MESSAGE="$(cat)"
+fi
+
+if [[ -z "$MESSAGE" ]]; then
+  echo "ERROR: No content provided (use --message or pipe via stdin)" >&2
+  exit 1
+fi
+
+# --- build record ---
+ADDED="$(date +%Y-%m-%d)"
+TARGET_FILE="$MEMORY_DIR/${DOMAIN}.md"
+
+RECORD="\n## ${TITLE}"
+RECORD+="\n**type:** ${TYPE}  "
+RECORD+="\n**added:** ${ADDED}  "
+RECORD+="\n**agent:** ${AGENT}  "
+
+if [[ -n "$TAGS" ]]; then
+  RECORD+="\n**tags:** ${TAGS}  "
+fi
+
+if [[ -n "$EXPIRES" ]]; then
+  RECORD+="\n**expires:** ${EXPIRES}  "
+fi
+
+RECORD+="\n\n${MESSAGE}\n"
+
+# --- append to file ---
+printf "$RECORD" >> "$TARGET_FILE"
+
+echo "✓ Written to $TARGET_FILE"
+echo "  domain:  $DOMAIN"
+echo "  type:    $TYPE"
+echo "  title:   $TITLE"
+[[ -n "$TAGS" ]]    && echo "  tags:    $TAGS"    || true
+[[ -n "$EXPIRES" ]] && echo "  expires: $EXPIRES" || true

@@ -1,0 +1,337 @@
+#!/usr/bin/env python3
+"""
+scratch-log: CLI tool for reading and analyzing memory/daily/*.log scratch log files.
+Provides a dashboard view with filtering, domain counts, and summaries.
+"""
+
+import argparse
+import collections
+import itertools
+import re
+import sys
+from dataclasses import dataclass
+from datetime import date, datetime, time
+from pathlib import Path
+from typing import List, Optional, Set
+
+
+# ANSI color codes for terminal output
+COLORS = {
+    'red': '31',
+    'green': '32',
+    'yellow': '33',
+    'cyan': '36',
+    'bold': '1',
+    'reset': '0'
+}
+
+
+def colorize(text: str, color_code: str) -> str:
+    """Apply ANSI color to text."""
+    return f"\033[{color_code}m{text}\033[{COLORS['reset']}m"
+
+
+@dataclass
+class LogEntry:
+    """Represents a parsed log entry."""
+    date: date
+    time: time
+    agent: str
+    message: str
+    raw: str
+
+
+def find_log_files() -> List[Path]:
+    """Find all log files in memory/daily/ and memory/daily/archive/."""
+    base_dir = Path('memory/daily')
+    log_files = []
+    
+    # Check if base directory exists
+    if not base_dir.exists():
+        print(colorize(f"Error: Directory '{base_dir}' does not exist.", COLORS['red']), file=sys.stderr)
+        sys.exit(1)
+    
+    # Find .log files in main directory
+    log_files.extend(base_dir.glob('*.log'))
+    
+    # Find .log files in archive subdirectory
+    archive_dir = base_dir / 'archive'
+    if archive_dir.exists():
+        log_files.extend(archive_dir.glob('*.log'))
+    
+    # Sort by filename (which includes date)
+    return sorted(log_files)
+
+
+def parse_log_file(path: Path) -> List[LogEntry]:
+    """Parse a log file and return list of LogEntry objects."""
+    entries = []
+    pattern = r'\[(\w+) (\d{2}):(\d{2})\] (.+)'
+    
+    try:
+        with open(path, 'r', encoding='utf-8') as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                    
+                match = re.match(pattern, line)
+                if match:
+                    agent, hour, minute, message = match.groups()
+                    # Extract date from filename (e.g., 2026-03-09.log)
+                    date_str = path.stem
+                    try:
+                        entry_date = datetime.strptime(date_str, '%Y-%m-%d').date()
+                    except ValueError:
+                        # Fallback to today if date parsing fails
+                        entry_date = date.today()
+                    
+                    entry_time = time(int(hour), int(minute))
+                    entries.append(LogEntry(
+                        date=entry_date,
+                        time=entry_time,
+                        agent=agent,
+                        message=message,
+                        raw=line
+                    ))
+    except Exception as e:
+        print(colorize(f"Warning: Could not parse {path}: {e}", COLORS['yellow']), file=sys.stderr)
+    
+    return entries
+
+
+def detect_domains(message: str) -> List[str]:
+    """Detect domains mentioned in a message."""
+    domains = []
+    domain_keywords = {
+        'lessons': 'lessons',
+        'infrastructure': 'infrastructure',
+        'auth': 'auth',
+        'agents': 'agents',
+        'projects': 'projects'
+    }
+    
+    message_lower = message.lower()
+    for domain, keyword in domain_keywords.items():
+        if keyword in message_lower:
+            domains.append(domain)
+    
+    return domains
+
+
+def filter_by_date(entries: List[LogEntry], start: Optional[date], end: Optional[date]) -> List[LogEntry]:
+    """Filter entries by date range."""
+    if start is None and end is None:
+        return entries
+    
+    filtered = []
+    for entry in entries:
+        if start and entry.date < start:
+            continue
+        if end and entry.date > end:
+            continue
+        filtered.append(entry)
+    return filtered
+
+
+def filter_by_agent(entries: List[LogEntry], agent: str) -> List[LogEntry]:
+    """Filter entries by agent name."""
+    return [e for e in entries if e.agent.lower() == agent.lower()]
+
+
+def filter_by_tag(entries: List[LogEntry], tag: str) -> List[LogEntry]:
+    """Filter entries by tag (appears inline in message)."""
+    tag_lower = tag.lower()
+    return [e for e in entries if tag_lower in e.message.lower()]
+
+
+def show_recent(entries: List[LogEntry], limit: int = 20) -> None:
+    """Display recent entries in a colored list format."""
+    if not entries:
+        print(colorize("No entries found.", COLORS['yellow']))
+        return
+    
+    # Sort by date and time, most recent first
+    sorted_entries = sorted(entries, key=lambda e: (e.date, e.time), reverse=True)[:limit]
+    
+    print(colorize(f"Recent entries (showing {len(sorted_entries)} of {len(entries)}):", COLORS['bold']))
+    print("-" * 60)
+    
+    for entry in sorted_entries:
+        date_str = entry.date.isoformat()
+        time_str = entry.time.strftime('%H:%M')
+        agent_str = colorize(entry.agent, COLORS['cyan'])
+        time_formatted = colorize(time_str, COLORS['yellow'])
+        
+        print(f"[{date_str} {time_formatted}] {agent_str}: {entry.message}")
+
+
+def show_domain_counts(entries: List[LogEntry]) -> None:
+    """Display counts of entries per domain."""
+    domain_counts = collections.defaultdict(int)
+    
+    for entry in entries:
+        domains = detect_domains(entry.message)
+        for domain in domains:
+            domain_counts[domain] += 1
+    
+    if not domain_counts:
+        print(colorize("No domain mentions found.", COLORS['yellow']))
+        return
+    
+    # Sort by count descending
+    sorted_domains = sorted(domain_counts.items(), key=lambda x: (-x[1], x[0]))
+    
+    print(colorize("Domain counts:", COLORS['bold']))
+    print("-" * 30)
+    
+    for domain, count in sorted_domains:
+        domain_colored = colorize(domain, COLORS['cyan'])
+        print(f"{domain_colored}: {count}")
+
+
+def show_today_summary(entries: List[LogEntry]) -> None:
+    """Display summary for today's entries."""
+    today = date.today()
+    today_entries = [e for e in entries if e.date == today]
+    
+    if not today_entries:
+        print(colorize("No entries found for today.", COLORS['yellow']))
+        return
+    
+    # Unique agents
+    agents = set(e.agent for e in today_entries)
+    
+    # Domain breakdown
+    domain_counts = collections.defaultdict(int)
+    for entry in today_entries:
+        domains = detect_domains(entry.message)
+        for domain in domains:
+            domain_counts[domain] += 1
+    
+    print(colorize("Today's Summary", COLORS['bold']))
+    print("-" * 30)
+    print(f"Date: {today.isoformat()}")
+    print(f"Total entries: {len(today_entries)}")
+    print(f"Unique agents: {len(agents)}")
+    print(f"Agents: {', '.join(sorted(agents))}")
+    
+    if domain_counts:
+        print("\nDomain mentions:")
+        for domain, count in sorted(domain_counts.items(), key=lambda x: (-x[1], x[0])):
+            domain_colored = colorize(domain, COLORS['cyan'])
+            print(f"  {domain_colored}: {count}")
+
+
+def main():
+    """Main entry point for the CLI tool."""
+    parser = argparse.ArgumentParser(
+        prog='scratch-log',
+        description='CLI tool for reading and analyzing memory/daily/*.log scratch log files.'
+    )
+    
+    subparsers = parser.add_subparsers(dest='command', help='Available commands')
+    
+    # List command
+    list_parser = subparsers.add_parser('list', help='List recent log entries')
+    list_parser.add_argument('--limit', '-n', type=int, default=20,
+                            help='Maximum number of entries to show (default: 20)')
+    list_parser.add_argument('--date-start', type=str,
+                            help='Start date (YYYY-MM-DD)')
+    list_parser.add_argument('--date-end', type=str,
+                            help='End date (YYYY-MM-DD)')
+    list_parser.add_argument('--agent', type=str,
+                            help='Filter by agent name')
+    list_parser.add_argument('--tag', type=str,
+                            help='Filter by tag (appears in message)')
+    
+    # Summary command
+    summary_parser = subparsers.add_parser('summary', help='Show today\'s summary')
+    summary_parser.add_argument('--today', action='store_true',
+                               help='Show summary for today (default behavior)')
+    
+    # Counts command
+    counts_parser = subparsers.add_parser('counts', help='Show domain counts')
+    counts_parser.add_argument('--date-start', type=str,
+                              help='Start date (YYYY-MM-DD)')
+    counts_parser.add_argument('--date-end', type=str,
+                              help='End date (YYYY-MM-DD)')
+    
+    args = parser.parse_args()
+    
+    if not args.command:
+        parser.print_help()
+        sys.exit(0)
+    
+    # Load all log entries
+    log_files = find_log_files()
+    all_entries = []
+    seen_raw = set()  # Deduplicate entries
+    
+    for log_file in log_files:
+        entries = parse_log_file(log_file)
+        for entry in entries:
+            if entry.raw not in seen_raw:
+                seen_raw.add(entry.raw)
+                all_entries.append(entry)
+    
+    # Apply filters
+    filtered_entries = all_entries
+    
+    if args.command == 'list':
+        # Parse date filters
+        start_date = None
+        end_date = None
+        
+        if args.date_start:
+            try:
+                start_date = datetime.strptime(args.date_start, '%Y-%m-%d').date()
+            except ValueError:
+                print(colorize(f"Invalid start date format: {args.date_start}. Use YYYY-MM-DD.", COLORS['red']), file=sys.stderr)
+                sys.exit(1)
+        
+        if args.date_end:
+            try:
+                end_date = datetime.strptime(args.date_end, '%Y-%m-%d').date()
+            except ValueError:
+                print(colorize(f"Invalid end date format: {args.date_end}. Use YYYY-MM-DD.", COLORS['red']), file=sys.stderr)
+                sys.exit(1)
+        
+        filtered_entries = filter_by_date(filtered_entries, start_date, end_date)
+        
+        if args.agent:
+            filtered_entries = filter_by_agent(filtered_entries, args.agent)
+        
+        if args.tag:
+            filtered_entries = filter_by_tag(filtered_entries, args.tag)
+        
+        show_recent(filtered_entries, args.limit)
+    
+    elif args.command == 'summary':
+        show_today_summary(filtered_entries)
+    
+    elif args.command == 'counts':
+        # Parse date filters for counts
+        start_date = None
+        end_date = None
+        
+        if args.date_start:
+            try:
+                start_date = datetime.strptime(args.date_start, '%Y-%m-%d').date()
+            except ValueError:
+                print(colorize(f"Invalid start date format: {args.date_start}. Use YYYY-MM-DD.", COLORS['red']), file=sys.stderr)
+                sys.exit(1)
+        
+        if args.date_end:
+            try:
+                end_date = datetime.strptime(args.date_end, '%Y-%m-%d').date()
+            except ValueError:
+                print(colorize(f"Invalid end date format: {args.date_end}. Use YYYY-MM-DD.", COLORS['red']), file=sys.stderr)
+                sys.exit(1)
+        
+        filtered_entries = filter_by_date(filtered_entries, start_date, end_date)
+        show_domain_counts(filtered_entries)
+
+
+if __name__ == '__main__':
+    main()
